@@ -18,13 +18,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
-DIRECTIVES = frozenset({"pick", "drop", "update"})
+DIRECTIVES = frozenset({"pick", "drop", "drop!", "update"})
 PKG_RE = re.compile(r"^[A-Za-z0-9@_.+-]+$")
+REQUIRED_MARK = re.compile(r"\s*\*\s*$")
 
 HEADER = """# cherry-pack 清单
 # pick <pkg>    确保安装（未装则安装）
-# drop <pkg>    卸载该包
+# drop <pkg>    卸载该包（若被其他包依赖则报错）
+# drop! <pkg>   级联卸载该包及依赖它的包（Rcns）
 # update <pkg>  更新该包（yay -Syu <pkg>）
+# 包名后的 ' *' 表示该包被其他已安装包依赖，解析时忽略；需要级联卸载时将其改为 drop!。
 # 相对上次快照删除 pick 行视为卸载该包；注释与空行忽略。
 # 同一包出现冲突指令会直接报错中止。
 """
@@ -84,14 +87,14 @@ def parse_manifest(text: str) -> List[Directive]:
     directives: List[Directive] = []
     seen: Dict[str, Directive] = {}
     for lineno, raw in enumerate(text.splitlines(), 1):
-        line = raw.split("#", 1)[0].strip()
+        line = REQUIRED_MARK.sub("", raw.split("#", 1)[0].strip()).strip()
         if not line:
             continue
         parts = line.split()
         kind = parts[0]
         if kind not in DIRECTIVES or len(parts) != 2:
             raise CherryPackError(
-                "第 %d 行: 无效指令 %r（应为 'pick|drop|update <pkg>'）" % (lineno, line)
+                "第 %d 行: 无效指令 %r（应为 'pick|drop|drop!|update <pkg>'）" % (lineno, line)
             )
         pkg = parts[1]
         if not PKG_RE.match(pkg) or pkg.startswith("-"):
@@ -115,8 +118,15 @@ def canonical_directive(line: str) -> Directive:
     return Directive(parts[0], parts[1], line)
 
 
-def generate_manifest(installed: Sequence[str]) -> str:
-    return HEADER + "".join("pick %s\n" % pkg for pkg in sorted(installed))
+def generate_manifest(
+    installed: Sequence[str], required_by: Optional[Dict[str, List[str]]] = None
+) -> str:
+    required_by = required_by or {}
+    lines = []
+    for pkg in sorted(installed):
+        marker = " *" if required_by.get(pkg) else ""
+        lines.append("pick %s%s\n" % (pkg, marker))
+    return HEADER + "".join(lines)
 
 
 def build_baseline(snapshot_text: Optional[str], installed: Sequence[str]) -> List[str]:
@@ -159,6 +169,11 @@ def build_job(kind: str, pkg: str, noconfirm: bool, backend: str = "yay") -> Job
         return Job(
             "uninstall", pkg, "卸载 %s" % pkg,
             with_noconfirm([backend, "-Rns", pkg], noconfirm),
+        )
+    if kind == "uninstall_cascade":
+        return Job(
+            "uninstall_cascade", pkg, "级联卸载 %s" % pkg,
+            with_noconfirm([backend, "-Rcns", pkg], noconfirm),
         )
     if kind == "update":
         return Job(
@@ -274,10 +289,11 @@ def derive_jobs(
             if not resolver.exists(pkg):
                 raise CherryPackError("包不存在: %s" % pkg)
             jobs.append(build_job("install", pkg, noconfirm, backend))
-        elif action == "drop":
+        elif action in ("drop", "drop!"):
             if pkg not in installed_set:
                 raise CherryPackError("包未安装，无法卸载: %s" % pkg)
-            jobs.append(build_job("uninstall", pkg, noconfirm, backend))
+            job_kind = "uninstall_cascade" if action == "drop!" else "uninstall"
+            jobs.append(build_job(job_kind, pkg, noconfirm, backend))
         elif action == "update":
             if not resolver.exists(pkg):
                 raise CherryPackError("包不存在: %s" % pkg)
@@ -429,6 +445,71 @@ def get_installed() -> List[str]:
     return [line.split()[0] for line in res.stdout.splitlines() if line.strip()]
 
 
+def get_dependencies() -> Tuple[Dict[str, List[str]], Dict[str, List[str]]]:
+    """Return (required_by, depends_on) maps from `pacman -Qi`."""
+    res = subprocess.run(
+        ["pacman", "-Qi"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    if res.returncode != 0:
+        raise CherryPackError("获取包依赖信息失败: pacman -Qi")
+    required_by: Dict[str, List[str]] = {}
+    depends_on: Dict[str, List[str]] = {}
+    name = None
+    for line in res.stdout.splitlines():
+        if ":" not in line:
+            continue
+        key, _, value = line.partition(":")
+        key, value = key.strip(), value.strip()
+        if key == "Name":
+            name = value
+            required_by.setdefault(name, [])
+            depends_on.setdefault(name, [])
+        elif name is None:
+            continue
+        elif key == "Required by" and value and value != "None":
+            required_by[name] = value.split()
+        elif key == "Depends On" and value and value != "None":
+            depends_on[name] = value.split()
+    return required_by, depends_on
+
+
+def check_uninstall_dependencies(
+    jobs: Sequence[Job],
+    required_by: Dict[str, List[str]],
+    depends_on: Dict[str, List[str]],
+) -> None:
+    """Reject plain uninstalls whose hard dependents will remain installed."""
+    removed = set()
+    for job in jobs:
+        if job.kind not in ("uninstall", "uninstall_cascade"):
+            continue
+        if job.kind == "uninstall":
+            deps = [p for p in required_by.get(job.pkg, []) if p not in removed]
+            if deps:
+                raise CherryPackError(
+                    "包 %s 被 %s 依赖，无法普通卸载；将其改为 drop! 可级联卸载"
+                    % (job.pkg, ", ".join(sorted(deps)))
+                )
+        removed.add(job.pkg)
+        # -Rcns removes all packages depending on the target, recursively.
+        if job.kind == "uninstall_cascade":
+            stack = list(required_by.get(job.pkg, []))
+            while stack:
+                pkg = stack.pop()
+                if pkg in removed:
+                    continue
+                removed.add(pkg)
+                stack.extend(required_by.get(pkg, []))
+        # -Rns/-Rcns also remove dependencies that nothing else requires.
+        stack = [job.pkg]
+        while stack:
+            pkg = stack.pop()
+            for dep in depends_on.get(pkg, []):
+                if dep not in removed and set(required_by.get(dep, [])).issubset(removed):
+                    removed.add(dep)
+                    stack.append(dep)
+
+
 def handle_resume(noconfirm: bool) -> int:
     jobs, manifest, saved_noconfirm = load_pending()
     use_noconfirm = noconfirm or saved_noconfirm
@@ -464,7 +545,8 @@ def run_normal(noconfirm: bool) -> int:
         raise CherryPackError("pacman -Sy 失败，已中止")
 
     installed = get_installed()
-    initial = generate_manifest(installed)
+    required_by, depends_on = get_dependencies()
+    initial = generate_manifest(installed, required_by)
     snap = snapshot_path()
     snapshot_text = snap.read_text(encoding="utf-8") if snap.exists() else None
     baseline = build_baseline(snapshot_text, installed)
@@ -488,6 +570,7 @@ def run_normal(noconfirm: bool) -> int:
 
         resolver = PackageResolver(installed, noconfirm, backend)
         jobs = derive_jobs(baseline, edited, installed, resolver, noconfirm, backend)
+        check_uninstall_dependencies(jobs, required_by, depends_on)
         effective_manifest = "\n".join(d.line for d in edited) + "\n"
 
         if not jobs:

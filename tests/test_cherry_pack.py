@@ -43,6 +43,13 @@ class ParseTests(unittest.TestCase):
         ])
         self.assertEqual([d.line for d in directives], ["pick foo", "drop bar", "update baz"])
 
+    def test_required_marker_ignored_and_drop_bang_supported(self):
+        directives = cp.parse_manifest("pick glibc *\ndrop! foo\n")
+        self.assertEqual([(d.kind, d.pkg, d.line) for d in directives], [
+            ("pick", "glibc", "pick glibc"),
+            ("drop!", "foo", "drop! foo"),
+        ])
+
     def test_duplicate_identical_directive_is_deduplicated(self):
         directives = cp.parse_manifest("pick foo\npick foo\n")
         self.assertEqual(len(directives), 1)
@@ -109,6 +116,38 @@ class JobDerivationTests(unittest.TestCase):
         with self.assertRaisesRegex(cp.CherryPackError, "包未安装"):
             cp.derive_jobs([], edited, ["foo"], self.resolver, False)
 
+    def test_drop_bang_cascades_and_plain_drop_checks_dependents(self):
+        required_by = {"bar": ["foo"]}
+        depends_on = {"foo": ["bar"]}
+        installed = ["foo", "bar"]
+        baseline = ["pick bar", "pick foo"]
+
+        plain = cp.parse_manifest("drop bar\npick foo\n")
+        jobs = cp.derive_jobs(baseline, plain, installed, self.resolver, False)
+        with self.assertRaisesRegex(cp.CherryPackError, "被 foo 依赖"):
+            cp.check_uninstall_dependencies(jobs, required_by, depends_on)
+
+        cascade = cp.parse_manifest("drop! bar\npick foo\n")
+        jobs = cp.derive_jobs(baseline, cascade, installed, self.resolver, False)
+        cp.check_uninstall_dependencies(jobs, required_by, depends_on)
+        self.assertEqual(jobs[0].argv, ("yay", "-Rcns", "bar"))
+
+        # Deleting a pick line for a required package is also a plain uninstall.
+        deleted = cp.parse_manifest("pick foo\n")
+        jobs = cp.derive_jobs(baseline, deleted, installed, self.resolver, False)
+        with self.assertRaisesRegex(cp.CherryPackError, "被 foo 依赖"):
+            cp.check_uninstall_dependencies(jobs, required_by, depends_on)
+
+        # A dependent removed earlier by cascade does not block a later plain drop.
+        both = cp.parse_manifest("drop! bar\ndrop foo\n")
+        jobs = cp.derive_jobs(baseline, both, installed, self.resolver, False)
+        cp.check_uninstall_dependencies(jobs, required_by, depends_on)
+
+    def test_generate_manifest_marks_required_packages(self):
+        text = cp.generate_manifest(["bar", "foo"], {"bar": ["foo"]})
+        self.assertIn("pick bar *\n", text)
+        self.assertIn("pick foo\n", text)
+
     def test_noconfirm_passed_to_package_manager(self):
         edited = cp.parse_manifest("pick newpkg\ndrop bar\nupdate baz\n")
         jobs = cp.derive_jobs(
@@ -167,8 +206,14 @@ class EndToEndTests(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def make_runner(self, edit_manifest=None, fail_on=None):
+    def make_runner(self, edit_manifest=None, fail_on=None, qi_output=None):
         calls = []
+        if qi_output is None:
+            qi_output = (
+                "Name : foo\nDepends On : None\nRequired by : None\n\n"
+                "Name : bar\nDepends On : None\nRequired by : None\n\n"
+                "Name : baz\nDepends On : None\nRequired by : None\n\n"
+            )
 
         def fake_run(argv, *args, **kwargs):
             argv = list(argv)
@@ -177,6 +222,8 @@ class EndToEndTests(unittest.TestCase):
                 if argv[:2] == ["pacman", "-Sy"]:
                     return Completed(0)
                 return Completed(0, "foo 1.0-1\nbar 2.0-1\nbaz 3.0-1\n")
+            if argv == ["pacman", "-Qi"]:
+                return Completed(0, qi_output)
             if argv == ["pacman", "-Slq"]:
                 return Completed(0, "newpkg\n")
             if argv[:2] == ["yay", "-Si"]:
@@ -212,6 +259,44 @@ class EndToEndTests(unittest.TestCase):
             ["yay", "-S", "--needed", "newpkg", "--noconfirm"],
         ])
         self.assertEqual(list((self.base / "runtime").iterdir()), [])
+
+    def test_required_marker_and_cascade_uninstall_end_to_end(self):
+        qi = (
+            "Name : foo\nDepends On : bar\nRequired by : None\n\n"
+            "Name : bar\nDepends On : None\nRequired by : foo\n\n"
+            "Name : baz\nDepends On : None\nRequired by : None\n\n"
+        )
+        seen = {}
+
+        def edit(text):
+            seen["generated"] = text
+            return text.replace("pick bar *", "drop! bar")
+
+        fake_run, calls = self.make_runner(edit_manifest=edit, qi_output=qi)
+        with mock.patch.object(cp.subprocess, "run", side_effect=fake_run), \
+             mock.patch.dict("os.environ", {"EDITOR": "myeditor"}):
+            rc = cp.main([])
+        self.assertEqual(rc, 0)
+        self.assertIn("pick bar *\n", seen["generated"])
+        self.assertEqual([c for c in calls if c[0] == "yay"], [["yay", "-Rcns", "bar"]])
+        self.assertIn("drop! bar\n", cp.snapshot_path().read_text(encoding="utf-8"))
+
+    def test_plain_drop_of_required_package_aborts(self):
+        qi = (
+            "Name : foo\nDepends On : bar\nRequired by : None\n\n"
+            "Name : bar\nDepends On : None\nRequired by : foo\n\n"
+            "Name : baz\nDepends On : None\nRequired by : None\n\n"
+        )
+        fake_run, calls = self.make_runner(
+            edit_manifest=lambda text: text.replace("pick bar *", "drop bar"),
+            qi_output=qi,
+        )
+        with mock.patch.object(cp.subprocess, "run", side_effect=fake_run), \
+             mock.patch.dict("os.environ", {"EDITOR": "myeditor"}):
+            rc = cp.main([])
+        self.assertEqual(rc, 1)
+        self.assertEqual([c for c in calls if c[0] == "yay"], [])
+        self.assertFalse(cp.snapshot_path().exists())
 
     def test_editor_nonzero_does_not_touch_system(self):
         def fake_run(argv, *args, **kwargs):
@@ -284,6 +369,9 @@ class EndToEndTests(unittest.TestCase):
                 return Completed(0)
             if argv[:2] == ["pacman", "-Q"]:
                 return Completed(0, "foo 1.0-1\nbar 2.0-1\n")
+            if argv == ["pacman", "-Qi"]:
+                return Completed(0, "Name : foo\nDepends On : None\nRequired by : None\n\n"
+                                    "Name : bar\nDepends On : None\nRequired by : None\n\n")
             if argv == ["pacman", "-Slq"]:
                 return Completed(0, "newpkg\n")
             if argv[0] == "myeditor":

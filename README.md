@@ -18,10 +18,12 @@ cherry-pack --abort
 
 ```
 pick <pkg>    确保安装（未装则执行 yay -S --needed <pkg>）
-drop <pkg>    卸载该包（yay -Rns <pkg>）
+drop <pkg>    卸载该包（yay -Rns <pkg>；若仍被其他包依赖则报错）
+drop! <pkg>   级联卸载该包及依赖它的包（yay -Rcns <pkg>）
 update <pkg>  更新该包（yay -Syu <pkg>）
 ```
 
+- 生成的清单会在被其他已安装包依赖的包名后加 ` *` 作为标记，解析时忽略；需要级联卸载时把该行的 `pick` 改为 `drop!`（如 `pick foo *` → `drop! foo`）。
 - 注释（`#` 开头或行尾）与空行忽略。
 - 相对上次快照删除一行 `pick <pkg>` 视为卸载该包；删除 `drop`/`update` 行不产生 job。
 - 将快照中的 `pick <pkg>` 改为 `drop <pkg>` 或 `update <pkg>` 视为合法的状态转换。
