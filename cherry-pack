@@ -1,0 +1,547 @@
+#!/usr/bin/env python3
+"""cherry-pack - manage Arch Linux packages like cherry-pick.
+
+Python 3 standard library only; no extra runtime dependencies.
+"""
+
+import argparse
+import difflib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+DIRECTIVES = frozenset({"pick", "drop", "update"})
+PKG_RE = re.compile(r"^[A-Za-z0-9@_.+-]+$")
+
+HEADER = """# cherry-pack 清单
+# pick <pkg>    确保安装（未装则安装）
+# drop <pkg>    卸载该包
+# update <pkg>  更新该包（yay -Syu <pkg>）
+# 相对上次快照删除 pick 行视为卸载该包；注释与空行忽略。
+# 同一包出现冲突指令会直接报错中止。
+"""
+
+
+class CherryPackError(Exception):
+    """User-facing error that aborts without modifying the system."""
+
+
+@dataclass(frozen=True)
+class Directive:
+    kind: str
+    pkg: str
+    line: str
+    lineno: int = 0
+
+
+@dataclass(frozen=True)
+class Job:
+    kind: str
+    pkg: str
+    description: str
+    argv: Tuple[str, ...]
+
+
+def state_dir() -> Path:
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(base) / "cherry-pack"
+
+
+def snapshot_path() -> Path:
+    return state_dir() / "manifest"
+
+
+def runtime_dir() -> Path:
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg and os.path.isdir(xdg) and os.access(xdg, os.W_OK):
+        return Path(xdg)
+    return Path(tempfile.gettempdir())
+
+
+def pending_dir() -> Path:
+    uid = os.getuid() if hasattr(os, "getuid") else "user"
+    return runtime_dir() / ("cherry-pack-%s" % uid)
+
+
+def pending_sh() -> Path:
+    return pending_dir() / "pending.sh"
+
+
+def pending_json() -> Path:
+    return pending_dir() / "state.json"
+
+
+def parse_manifest(text: str) -> List[Directive]:
+    """Parse manifest text, ignoring comments/blank lines and rejecting conflicts."""
+    directives: List[Directive] = []
+    seen: Dict[str, Directive] = {}
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split()
+        kind = parts[0]
+        if kind not in DIRECTIVES or len(parts) != 2:
+            raise CherryPackError(
+                "第 %d 行: 无效指令 %r（应为 'pick|drop|update <pkg>'）" % (lineno, line)
+            )
+        pkg = parts[1]
+        if not PKG_RE.match(pkg) or pkg.startswith("-"):
+            raise CherryPackError("第 %d 行: 无效包名 %r" % (lineno, pkg))
+        canonical = "%s %s" % (kind, pkg)
+        prev = seen.get(pkg)
+        if prev is not None and prev.kind != kind:
+            raise CherryPackError(
+                "第 %d 行: 包 %s 指令冲突（%s 与 %s）"
+                % (lineno, pkg, prev.kind, kind)
+            )
+        if prev is None:
+            directive = Directive(kind, pkg, canonical, lineno)
+            seen[pkg] = directive
+            directives.append(directive)
+    return directives
+
+
+def canonical_directive(line: str) -> Directive:
+    parts = line.split()
+    return Directive(parts[0], parts[1], line)
+
+
+def generate_manifest(installed: Sequence[str]) -> str:
+    return HEADER + "".join("pick %s\n" % pkg for pkg in sorted(installed))
+
+
+def build_baseline(snapshot_text: Optional[str], installed: Sequence[str]) -> List[str]:
+    """Build the diff baseline: last snapshot plus picks for newly installed packages."""
+    baseline: Dict[str, Directive] = {}
+    if snapshot_text:
+        try:
+            for directive in parse_manifest(snapshot_text):
+                baseline[directive.pkg] = directive
+        except CherryPackError as exc:
+            print("警告: 状态快照无效，已忽略: %s" % exc, file=sys.stderr)
+            baseline.clear()
+    for pkg in sorted(installed):
+        if pkg not in baseline:
+            baseline[pkg] = Directive("pick", pkg, "pick %s" % pkg)
+    return [d.line for d in baseline.values()]
+
+
+def with_noconfirm(argv: Sequence[str], noconfirm: bool) -> Tuple[str, ...]:
+    args = list(argv)
+    if noconfirm and "--noconfirm" not in args:
+        args.append("--noconfirm")
+    return tuple(args)
+
+
+def detect_backend() -> str:
+    """Use yay when available, otherwise fall back to pacman."""
+    if not shutil.which("pacman"):
+        raise CherryPackError("未找到 pacman，cherry-pack 需要 Arch Linux")
+    return "yay" if shutil.which("yay") else "pacman"
+
+
+def build_job(kind: str, pkg: str, noconfirm: bool, backend: str = "yay") -> Job:
+    if kind == "install":
+        return Job(
+            "install", pkg, "安装 %s" % pkg,
+            with_noconfirm([backend, "-S", "--needed", pkg], noconfirm),
+        )
+    if kind == "uninstall":
+        return Job(
+            "uninstall", pkg, "卸载 %s" % pkg,
+            with_noconfirm([backend, "-Rns", pkg], noconfirm),
+        )
+    if kind == "update":
+        return Job(
+            "update", pkg, "更新 %s" % pkg,
+            with_noconfirm([backend, "-Syu", pkg], noconfirm),
+        )
+    raise ValueError("unknown job kind: %s" % kind)
+
+
+class PackageResolver:
+    """Check package existence against installed packages, sync repos and AUR."""
+
+    def __init__(
+        self, installed: Sequence[str], noconfirm: bool, backend: str = "yay"
+    ) -> None:
+        self.installed = set(installed)
+        self.noconfirm = noconfirm
+        self.backend = backend
+        self._repo: Optional[set] = None
+        self.aur_cache: Dict[str, bool] = {}
+
+    def _get_repo(self) -> set:
+        if self._repo is None:
+            try:
+                res = subprocess.run(
+                    ["pacman", "-Slq"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+                )
+            except OSError:
+                self._repo = set()
+            else:
+                if res.returncode != 0:
+                    self._repo = set()
+                else:
+                    self._repo = {
+                        line.strip() for line in res.stdout.splitlines() if line.strip()
+                    }
+        return self._repo
+
+    def exists(self, pkg: str) -> bool:
+        if pkg in self.installed or pkg in self._get_repo():
+            return True
+        return self._aur_exists(pkg)
+
+    def _aur_exists(self, pkg: str) -> bool:
+        if self.backend != "yay":
+            return False
+        if pkg not in self.aur_cache:
+            cmd = ["yay", "-Si", pkg]
+            if self.noconfirm:
+                cmd.append("--noconfirm")
+            try:
+                res = subprocess.run(
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+                )
+            except OSError:
+                self.aur_cache[pkg] = False
+                return False
+            ok = res.returncode == 0 and any(
+                line.split(":", 1)[0].strip() == "Name"
+                and line.split(":", 1)[1].strip() == pkg
+                for line in res.stdout.splitlines()
+                if ":" in line
+            )
+            self.aur_cache[pkg] = ok
+        return self.aur_cache[pkg]
+
+
+def derive_jobs(
+    baseline: Sequence[str],
+    edited: Sequence[Directive],
+    installed: Sequence[str],
+    resolver: PackageResolver,
+    noconfirm: bool,
+    backend: str = "yay",
+) -> List[Job]:
+    """Turn top-to-bottom diff blocks into one job per package."""
+    installed_set = set(installed)
+    events: Dict[str, Dict[str, List[Directive]]] = {}
+    order: List[str] = []
+
+    def record(op: str, directive: Directive) -> None:
+        if directive.pkg not in events:
+            events[directive.pkg] = {"adds": [], "dels": []}
+            order.append(directive.pkg)
+        events[directive.pkg]["adds" if op == "add" else "dels"].append(directive)
+
+    matcher = difflib.SequenceMatcher(None, baseline, [d.line for d in edited])
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        if tag in ("delete", "replace"):
+            for line in baseline[i1:i2]:
+                record("del", canonical_directive(line))
+        if tag in ("insert", "replace"):
+            for directive in edited[j1:j2]:
+                record("add", directive)
+
+    jobs: List[Job] = []
+    for pkg in order:
+        adds = events[pkg]["adds"]
+        dels = events[pkg]["dels"]
+        if not adds:
+            # Deleting a pick line from the baseline means uninstalling that package;
+            # removing a one-shot drop/update directive produces no job.
+            if any(d.kind == "pick" for d in dels) and pkg in installed_set:
+                jobs.append(build_job("uninstall", pkg, noconfirm, backend))
+            continue
+
+        action = adds[-1].kind
+        if action == "pick":
+            if pkg in installed_set:
+                continue  # already installed: ensure satisfied
+            if not resolver.exists(pkg):
+                raise CherryPackError("包不存在: %s" % pkg)
+            jobs.append(build_job("install", pkg, noconfirm, backend))
+        elif action == "drop":
+            if pkg not in installed_set:
+                raise CherryPackError("包未安装，无法卸载: %s" % pkg)
+            jobs.append(build_job("uninstall", pkg, noconfirm, backend))
+        elif action == "update":
+            if not resolver.exists(pkg):
+                raise CherryPackError("包不存在: %s" % pkg)
+            jobs.append(build_job("update", pkg, noconfirm, backend))
+    return jobs
+
+
+def run_command(argv: Sequence[str]) -> int:
+    """Run a command with an argument list (never shell=True); inherit stdio."""
+    try:
+        return subprocess.run(list(argv)).returncode
+    except OSError as exc:
+        print("命令执行失败: %s" % exc, file=sys.stderr)
+        return 1
+
+
+def confirm(prompt: str) -> bool:
+    try:
+        answer = input("%s [Y/n] " % prompt)
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer.strip().lower() not in ("n", "no")
+
+
+def show_plan(jobs: Sequence[Job]) -> None:
+    print("\n将执行以下 %d 个 job:" % len(jobs))
+    for idx, job in enumerate(jobs, 1):
+        print("  %d. %s" % (idx, job.description))
+        print("     $ %s" % shlex.join(list(job.argv)))
+    print()
+
+
+def execute_jobs(jobs: Sequence[Job]) -> Tuple[List[Job], int]:
+    total = len(jobs)
+    for idx, job in enumerate(jobs, 1):
+        print("[%d/%d] %s: %s" % (idx, total, job.description, shlex.join(list(job.argv))), flush=True)
+        rc = run_command(job.argv)
+        if rc != 0:
+            print("job 失败（退出码 %d）: %s" % (rc, job.description), file=sys.stderr)
+            return list(jobs[idx - 1:]), rc
+    return [], 0
+
+
+def write_snapshot(text: str) -> None:
+    path = snapshot_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".manifest-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def write_pending(jobs: Sequence[Job], manifest: str, noconfirm: bool) -> None:
+    directory = pending_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "#!/bin/sh",
+        "# cherry-pack 未完成的任务；使用 'cherry-pack --continue' 续跑，或 'cherry-pack --abort' 放弃",
+        "# 也可以手动修正以下命令后运行 cherry-pack --continue",
+        "",
+    ]
+    for job in jobs:
+        lines.append("# job: %s" % job.description)
+        lines.append(shlex.join(list(job.argv)))
+    script = pending_sh()
+    script.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    script.chmod(0o700)
+    state = {
+        "manifest": manifest,
+        "noconfirm": noconfirm,
+        "descriptions": [job.description for job in jobs],
+    }
+    pending_json().write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def load_pending() -> Tuple[List[Job], str, bool]:
+    script = pending_sh()
+    state_file = pending_json()
+    if not script.exists() or not state_file.exists():
+        raise CherryPackError("没有待续任务")
+    try:
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        manifest = state["manifest"]
+        saved_noconfirm = bool(state.get("noconfirm", False))
+        descriptions = state.get("descriptions", [])
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise CherryPackError("待续状态文件损坏，请使用 cherry-pack --abort 清理: %s" % exc)
+
+    commands: List[Tuple[str, ...]] = []
+    for raw in script.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            argv = shlex.split(line)
+        except ValueError as exc:
+            raise CherryPackError("待续 shell 文件解析失败: %s" % exc)
+        if argv:
+            commands.append(tuple(argv))
+    if not commands:
+        raise CherryPackError("待续 shell 文件无有效命令，请使用 cherry-pack --abort 清理")
+
+    jobs: List[Job] = []
+    for idx, argv in enumerate(commands):
+        desc = descriptions[idx] if idx < len(descriptions) else shlex.join(list(argv))
+        jobs.append(Job("pending", "", desc, argv))
+    return jobs, manifest, saved_noconfirm
+
+
+def cleanup_pending() -> None:
+    for path in (pending_sh(), pending_json()):
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+    try:
+        pending_dir().rmdir()
+    except OSError:
+        pass
+
+
+def find_editor() -> List[str]:
+    candidates: List[List[str]] = []
+    editor = os.environ.get("EDITOR", "").strip()
+    if editor:
+        try:
+            argv = shlex.split(editor)
+            if argv:
+                candidates.append(argv)
+        except ValueError:
+            print("警告: $EDITOR 解析失败，回退 vi/nano", file=sys.stderr)
+    candidates.extend([["vi"], ["nano"]])
+    for argv in candidates:
+        if shutil.which(argv[0]):
+            return argv
+    raise CherryPackError("未找到可用编辑器（$EDITOR / vi / nano）")
+
+
+def get_installed() -> List[str]:
+    res = subprocess.run(
+        ["pacman", "-Q"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    if res.returncode != 0:
+        raise CherryPackError("获取已安装包列表失败: pacman -Q")
+    return [line.split()[0] for line in res.stdout.splitlines() if line.strip()]
+
+
+def handle_resume(noconfirm: bool) -> int:
+    jobs, manifest, saved_noconfirm = load_pending()
+    use_noconfirm = noconfirm or saved_noconfirm
+    if use_noconfirm:
+        jobs = [
+            Job(job.kind, job.pkg, job.description, with_noconfirm(job.argv, True))
+            for job in jobs
+        ]
+    show_plan(jobs)
+    if not confirm("续跑以上计划？"):
+        print("已取消，待续任务仍保留。")
+        return 0
+    remaining, _ = execute_jobs(jobs)
+    if remaining:
+        write_pending(remaining, manifest, use_noconfirm)
+        print(
+            "仍有失败 job，剩余任务已保存到 %s；请使用 cherry-pack --continue 或 cherry-pack --abort"
+            % pending_sh(),
+            file=sys.stderr,
+        )
+        return 1
+    write_snapshot(manifest)
+    cleanup_pending()
+    print("完成，已更新状态快照。")
+    return 0
+
+
+def run_normal(noconfirm: bool) -> int:
+    backend = detect_backend()
+    print("包管理器: %s" % backend)
+
+    if run_command(with_noconfirm(["pacman", "-Sy"], noconfirm)) != 0:
+        raise CherryPackError("pacman -Sy 失败，已中止")
+
+    installed = get_installed()
+    initial = generate_manifest(installed)
+    snap = snapshot_path()
+    snapshot_text = snap.read_text(encoding="utf-8") if snap.exists() else None
+    baseline = build_baseline(snapshot_text, installed)
+
+    runtime_dir().mkdir(parents=True, exist_ok=True)
+    tempdir = Path(tempfile.mkdtemp(prefix="cherry-pack-", dir=str(runtime_dir())))
+    try:
+        manifest_file = tempdir / "manifest"
+        manifest_file.write_text(initial, encoding="utf-8")
+
+        editor = find_editor()
+        print("使用编辑器: %s" % shlex.join(editor))
+        rc = run_command(editor + [str(manifest_file)])
+        if rc != 0:
+            raise CherryPackError("编辑器退出码非 0 (%d)，已中止" % rc)
+
+        edited_text = manifest_file.read_text(encoding="utf-8")
+        edited = parse_manifest(edited_text)
+        if not edited:
+            raise CherryPackError("清单无有效内容，已中止")
+
+        resolver = PackageResolver(installed, noconfirm, backend)
+        jobs = derive_jobs(baseline, edited, installed, resolver, noconfirm, backend)
+        effective_manifest = "\n".join(d.line for d in edited) + "\n"
+
+        if not jobs:
+            write_snapshot(effective_manifest)
+            print("无变更，已更新状态快照。")
+            return 0
+
+        show_plan(jobs)
+        if not confirm("执行以上计划？"):
+            print("已取消，未修改系统。")
+            return 0
+
+        remaining, _ = execute_jobs(jobs)
+        if remaining:
+            write_pending(remaining, effective_manifest, noconfirm)
+            print(
+                "执行中断：失败的 job 及后续 job 已保存到 %s；请使用 cherry-pack --continue 或 cherry-pack --abort"
+                % pending_sh(),
+                file=sys.stderr,
+            )
+            return 1
+
+        write_snapshot(effective_manifest)
+        print("完成，已更新状态快照。")
+        return 0
+    finally:
+        shutil.rmtree(str(tempdir), ignore_errors=True)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="cherry-pack", description="像 cherry-pick 一样管理 Arch Linux 软件包"
+    )
+    parser.add_argument("--noconfirm", action="store_true", help="向 pacman/yay 传递 --noconfirm")
+    parser.add_argument("--continue", dest="resume", action="store_true", help="续跑失败的 job")
+    parser.add_argument("--abort", action="store_true", help="放弃并清理失败的 job 状态")
+    args = parser.parse_args(argv)
+
+    try:
+        if args.abort:
+            cleanup_pending()
+            print("已放弃待续任务并清理状态。")
+            return 0
+        if args.resume:
+            return handle_resume(args.noconfirm)
+        if pending_sh().exists():
+            raise CherryPackError(
+                "存在未完成的 job，请先运行 cherry-pack --continue 或 cherry-pack --abort"
+            )
+        return run_normal(args.noconfirm)
+    except CherryPackError as exc:
+        print("错误: %s" % exc, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
